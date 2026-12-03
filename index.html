@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+  <title>Небесный боец</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #425c92;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    // =========================================================================
+    // 1. ХОЛСТ, МАСШТАБИРОВАНИЕ, РЕКОРД И СОСТОЯНИЕ ИГРЫ
+    // =========================================================================
+    const c = document.getElementById('c');
+    const g = c.getContext('2d');
+    const REC_KEY = 'sky_fight_best_score_v2';
+
+    let W = 800, H = 450, S = 1;
+    function size() {
+      const d = Math.min(devicePixelRatio || 1, 2);
+      c.width = Math.max(1, innerWidth * d);
+      c.height = Math.max(1, innerHeight * d);
+      S = Math.min(c.width / 800, c.height / 450);
+      W = c.width / S;
+      H = c.height / S;
+    }
+    addEventListener('resize', size);
+    size();
+
+    let bestScore = 0;
+    try {
+      bestScore = Math.max(0, parseInt(localStorage.getItem(REC_KEY) || '0', 10) || 0);
+    } catch (_) {
+      bestScore = 0;
+    }
+
+    function saveBest() {
+      if (Number.isFinite(score) && score > bestScore) {
+        bestScore = Math.floor(score);
+        try {
+          localStorage.setItem(REC_KEY, String(bestScore));
+        } catch (_) {}
+      }
+    }
+
+    // Стартовый экран: карточка "Небесный боец" с кнопкой "Открыть" -> меню выбора героя
+    let state = 'launcher';
+    let P, E, D, wave, score, camX = 0, camY = 0, shake = 0, waitT = 0;
+    const keys = {}, T = new Map();
+    let joy = { x: 0, y: 0 }, jid = null, jo = { x: 0, y: 0 };
+
+    // =========================================================================
+    // 2. СИНТЕЗАТОР ЗВУКА (WEB AUDIO API)
+    // =========================================================================
+    let ac, noiseBuf, wind, out;
+    function audio() {
+      try {
+        if (!ac) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          ac = new AudioCtx();
+          noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+          const ch = noiseBuf.getChannelData(0);
+          for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+
+          const n = ac.createBufferSource();
+          const f = ac.createBiquadFilter();
+          wind = ac.createGain();
+          n.buffer = noiseBuf;
+          n.loop = true;
+          f.frequency.value = 500;
+          wind.gain.value = 0;
+          n.connect(f);
+          f.connect(wind);
+          wind.connect(ac.destination);
+          n.start();
+        }
+        if (ac.state === 'suspended') ac.resume();
+      } catch (_) {}
+    }
+
+    function bus() {
+      if (out) return out;
+      out = ac.createDynamicsCompressor();
+      out.connect(ac.destination);
+      const d = ac.createDelay();
+      const f = ac.createGain();
+      const inp = ac.createGain();
+      d.delayTime.value = 0.09;
+      f.gain.value = 0.22;
+      out.input = inp;
+      inp.connect(out);
+      inp.connect(d);
+      d.connect(f);
+      f.connect(d);
+      f.connect(out);
+      return out;
+    }
+
+    function tone(a, b, t, v = 0.15, type = 'sine') {
+      if (!ac) return;
+      try {
+        const o = ac.createOscillator();
+        const k = ac.createGain();
+        const n = ac.currentTime;
+        const dur = Math.max(0.01, t);
+        o.type = type;
+        o.frequency.setValueAtTime(Math.max(25, a), n);
+        o.frequency.exponentialRampToValueAtTime(Math.max(25, b), n + dur);
+        k.gain.setValueAtTime(Math.max(0.002, v), n);
+        k.gain.exponentialRampToValueAtTime(0.001, n + dur);
+        o.connect(k);
+        k.connect(bus().input);
+        o.start(n);
+        o.stop(n + dur);
+      } catch (_) {}
+    }
+
+    function noise(a, b, t, v = 0.3) {
+      if (!ac) return;
+      try {
+        const o = ac.createBufferSource();
+        const f = ac.createBiquadFilter();
+        const k = ac.createGain();
+        const n = ac.currentTime;
+        const dur = Math.max(0.01, t);
+        o.buffer = noiseBuf;
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(Math.max(40, a), n);
+        f.frequency.exponentialRampToValueAtTime(Math.max(40, b), n + dur);
+        k.gain.setValueAtTime(Math.max(0.002, v), n);
+        k.gain.exponentialRampToValueAtTime(0.001, n + dur);
+        o.connect(f);
+        f.connect(k);
+        k.connect(bus().input);
+        o.start(n, Math.random() * 0.4);
+        o.stop(n + dur);
+      } catch (_) {}
+    }
+
+    function burst(type, freq, q, t, v, delay = 0) {
+      if (!ac) return;
+      try {
+        const o = ac.createBufferSource();
+        const f = ac.createBiquadFilter();
+        const k = ac.createGain();
+        const n = ac.currentTime + Math.max(0, delay);
+        const dur = Math.max(0.01, t);
+        o.buffer = noiseBuf;
+        f.type = type;
+        f.frequency.setValueAtTime(Math.max(40, freq * (0.85 + Math.random() * 0.3)), n);
+        f.Q.value = Math.max(0.1, q);
+        k.gain.setValueAtTime(0.001, n);
+        k.gain.linearRampToValueAtTime(Math.max(0.002, v), n + 0.004);
+        k.gain.exponentialRampToValueAtTime(0.001, n + dur);
+        o.connect(f);
+        f.connect(k);
+        k.connect(bus().input);
+        o.start(n, Math.random() * 0.4);
+        o.stop(n + dur);
+      } catch (_) {}
+    }
+
+    function smack(heavy) {
+      const p = 0.85 + Math.random() * 0.3;
+      burst('bandpass', 1700, 0.8, 0.06, heavy ? 1.3 : 0.9);
+      burst('lowpass', 380, 1, heavy ? 0.28 : 0.14, heavy ? 1.4 : 0.9);
+      tone(150 * p, 42, heavy ? 0.3 : 0.14, heavy ? 0.8 : 0.5);
+      if (heavy) {
+        burst('highpass', 2600, 1, 0.04, 0.5, 0.025);
+        burst('bandpass', 900, 3, 0.07, 0.7, 0.05);
+        tone(65, 28, 0.55, 0.6);
+      }
+    }
+
+    // =========================================================================
+    // 3. КРОВЬ, РАСЧЛЕНЕНИЕ, ОТРЫВ КОНЕЧНОСТЕЙ И ЕДИНЫЙ УРОН ИГРОКУ
+    // =========================================================================
+    let blood = true, stop = 0, B = [], stains = [], flashes = [], parts = [], Q = [], extraFx = [];
+    let ripIdx = 0, finAnim = null;
+
+    function bleed(x, y, dir, n) {
+      if (!blood) return;
+      const count = Math.floor(n * 1.7);
+      for (let i = 0; i < count; i++) {
+        if (B.length > 420) B.shift();
+        const spd = 90 + Math.random() * 480;
+        B.push({
+          x: x + (Math.random() - 0.5) * 18,
+          y: y + (Math.random() - 0.5) * 14,
+          vx: dir * spd * (0.5 + Math.random()) + (Math.random() - 0.5) * 180,
+          vy: (Math.random() - 0.85) * 420 - Math.random() * 80,
+          r: 1.2 + Math.random() * 3.8,
+          t: 1.6 + Math.random() * 1.1,
+          g: 0.55 + Math.random() * 0.5
+        });
+      }
+    }
+
+    function breakApart(o, suit, trim, dir) {
+      if (!blood || !o) return;
+      const pieces = [
+        ['head', 3, -36],
+        ['torso', 0, -8],
+        ['arm', 14, -16],
+        ['arm', -14, -10],
+        ['leg', 6, 24],
+        ['leg', -9, 24],
+        ['arm', 8, -22],
+        ['leg', 2, 18]
+      ];
+      for (const [type, x, y] of pieces) {
+        if (parts.length > 110) parts.shift();
+        parts.push({
+          type,
+          suit,
+          trim,
+          x: o.x + x * (o.f || 1) + (Math.random() - 0.5) * 10,
+          y: o.y + y + (Math.random() - 0.5) * 8,
+          vx: dir * (120 + Math.random() * 380) + x * (o.f || 1) * 12 + (Math.random() - 0.5) * 100,
+          vy: -180 - Math.random() * 420,
+          a: (Math.random() - 0.5) * 2,
+          w: (Math.random() - 0.5) * 22,
+          t: 11 + Math.random() * 4,
+          drip: 1.6
+        });
+      }
+      bleed(o.x, o.y - 15, dir, 55);
+      bleed(o.x, o.y - 15, -dir, 28);
+      bleed(o.x, o.y - 5, 0, 18);
+      for (let i = 0; i < 4; i++) {
+        if (stains.length > 220) stains.shift();
+        stains.push({
+          x: o.x + (Math.random() - 0.5) * 70,
+          y: 3 + Math.random() * 10,
+          r: 10 + Math.random() * 18,
+          t: 18 + Math.random() * 10
+        });
+      }
+      shake = Math.max(shake, 22);
+      burst('lowpass', 600, 1, 0.45, 1.4);
+      burst('bandpass', 1100, 3, 0.12, 1.0, 0.03);
+      tone(90, 25, 0.6, 0.45, 'sawtooth');
+    }
+
+    function ripLimb(e, partType) {
+      if (!e || !blood) return;
+      e.lost = e.lost || {};
+      let chosen = partType;
+      if (e.lost[chosen]) {
+        chosen = ['arm', 'leg', 'head'].find(k => !e.lost[k]) || chosen;
+      }
+      e.lost[chosen] = true;
+      const dir = P ? (P.f || 1) : 1;
+      const py = chosen === 'head' ? e.y - 36 : chosen === 'leg' ? e.y + 20 : e.y - 14;
+      const [suit, trim] = colors(e);
+
+      if (parts.length > 110) parts.shift();
+      parts.push({
+        type: chosen,
+        suit,
+        trim,
+        x: e.x + dir * 12,
+        y: py,
+        vx: dir * (340 + Math.random() * 320),
+        vy: -300 - Math.random() * 240,
+        a: 0,
+        w: dir * (12 + Math.random() * 10),
+        t: 10,
+        drip: 1.8
+      });
+
+      if (Math.random() < 0.55 && parts.length < 100) {
+        parts.push({
+          type: chosen === 'head' ? 'arm' : 'arm',
+          suit,
+          trim,
+          x: e.x - dir * 8,
+          y: py + 8,
+          vx: -dir * (180 + Math.random() * 160),
+          vy: -200 - Math.random() * 150,
+          a: 0,
+          w: -dir * 10,
+          t: 7,
+          drip: 1.1
+        });
+      }
+
+      bleed(e.x, py, dir, 42);
+      bleed(e.x, py, -dir, 16);
+      if (stains.length > 220) stains.shift();
+      stains.push({ x: e.x + dir * 22, y: 3 + Math.random() * 6, r: 14 + Math.random() * 10, t: 16 });
+      stains.push({ x: e.x + dir * 8, y: 4 + Math.random() * 5, r: 8, t: 12 });
+      shake = Math.max(shake, 20);
+      smack(true);
+      tone(200, 40, 0.35, 0.45, 'sawtooth');
+      burst('bandpass', 800, 1.5, 0.2, 0.8);
+    }
+
+    function drawParts() {
+      for (const p of parts) {
+        g.save();
+        g.translate(p.x, p.y);
+        g.rotate(p.a);
+        g.globalAlpha = Math.max(0, Math.min(1, p.t * 0.9));
+        if (p.type === 'head') {
+          circle(0, 0, 11, '#e0ab83');
+          circle(0, -4, 9.5, '#1c2238');
+          circle(0, 9, 4, '#8e0d14');
+          circle(0, 11, 3, '#6e0b10');
+        } else if (p.type === 'torso') {
+          limb([0, -10, 2, 0, 0, 10], 22, p.suit);
+          limb([-7, 10, 0, 12, 7, 10], 5, p.trim);
+          circle(0, -14, 5, '#8e0d14');
+          circle(0, 14, 5, '#8e0d14');
+          circle(-6, 0, 3, '#6e0b10aa');
+          circle(5, 4, 2.5, '#6e0b10aa');
+        } else {
+          const leg = p.type === 'leg';
+          limb([-12, 0, 0, 4, 13, 0], leg ? 12 : 10, p.suit);
+          circle(14, 0, leg ? 6.5 : 6, leg ? '#1c2238' : '#e0ab83');
+          circle(-13, 0, 5, '#8e0d14');
+          circle(-15, 2, 2.5, '#6e0b10');
+        }
+        g.restore();
+      }
+      g.globalAlpha = 1;
+    }
+
+    function hurtPlayer(rawDmg, knockX = 0, knockY = 0, hurtT = 0.22, heavy = false) {
+      if (!P || inv > 0 || (finAnim && finAnim.t > 0) || shieldT > 0) return false;
+      const armorMult = Math.max(0.25, P.armor || 1);
+      // Лёгкое смягчение входящего урона для более комфортной сложности
+      const finalDmg = Math.max(1, rawDmg * armorMult * 0.75);
+      P.hp -= finalDmg;
+      if (P.hp <= 0 && P.secondWind && !P.swUsed) {
+        P.hp = 15;
+        P.swUsed = true;
+        inv = Math.max(inv, 1.2);
+        ring = { x: P.x, y: P.y - 15, t: 0.5 };
+        tone(400, 900, 0.4, 0.3, 'triangle');
+      }
+      P.hurt = Math.max(P.hurt || 0, hurtT);
+      if (knockX) P.vx += knockX;
+      if (knockY) P.vy += knockY;
+      shake = Math.max(shake, heavy ? 18 : 9);
+      smack(heavy);
+      bleed(P.x, P.y - 24, Math.sign(knockX) || -(P.f || 1), heavy ? 16 : 9);
+      flashes.push({ x: P.x, y: P.y - 24, t: 0.12, r: heavy ? 42 : 26 });
+      saveBest();
+      return true;
+    }
+
+    // =========================================================================
+    // 4. ЗАХВАТ, ОТРЫВ, ДОБИВАНИЕ, ЛУЧ, РЫВКИ И СПЕЦПРИЁМЫ
+    // =========================================================================
+    let held = null, holdT = 0, beam = null, sizzle = 0;
+
+    function ripHeld() {
+      if (!held || !E.includes(held)) return;
+      const e = held;
+      const order = ['arm', 'leg', 'head'];
+      const pt = order[ripIdx % order.length];
+      ripIdx++;
+      ripLimb(e, pt);
+      e.hp -= (pt === 'head' ? 999 : 34) * P.mul;
+      holdT = Math.max(0, holdT - 0.65);
+      score += pt === 'head' ? 120 : 60;
+      saveBest();
+      sup = Math.min(100, sup + 16);
+      if (e.hp <= 0) {
+        held = null;
+        holdT = 0;
+      }
+    }
+
+    function grab() {
+      if (held) {
+        const e = held;
+        held = null;
+        let x = joy.x + (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+        let y = joy.y + (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+        if (Math.hypot(x, y) < 0.3) {
+          x = P.f;
+          y = 0.5;
+        }
+        const l = Math.hypot(x, y) || 1;
+        e.vx = (x / l) * 1250;
+        e.vy = (y / l) * 1250;
+        e.stun = 1.3;
+        e.thrown = 1;
+        e.hp -= 12;
+        P.atk = 0.25;
+        P.cd = 0.3;
+        burst('bandpass', 600, 1, 0.35, 0.9);
+        tone(220, 70, 0.3, 0.3);
+        return;
+      }
+      if (P.cd > 0) return;
+      P.cd = 0.35;
+      P.atk = 0.2;
+      const e = E.find(item => !item.boss && Math.abs(item.x - P.x) < 95 && Math.abs(item.y - P.y) < 75);
+      if (!e) {
+        burst('bandpass', 800, 1, 0.1, 0.2);
+        return;
+      }
+      held = e;
+      holdT = P.grabBoost ? 4.2 : 2.8;
+      ripIdx = 0;
+      e.warn = 0;
+      e.guard = 0;
+      e.thrown = 0;
+      P.f = Math.sign(e.x - P.x) || P.f;
+      burst('lowpass', 500, 1, 0.12, 1);
+      tone(120, 60, 0.15, 0.4);
+    }
+
+    function finisherTarget() {
+      if (!E || !P) return null;
+      return E.find(e =>
+        e.hp > 0 &&
+        (e.hp / e.max <= 0.35 || (e.hp / e.max <= 0.48 && e.stun > 0.1)) &&
+        Math.hypot(e.x - P.x, e.y - P.y) < 320
+      ) || null;
+    }
+
+    function doFinisher() {
+      if (finAnim || met) return;
+      const t = finisherTarget();
+      if (!t) return;
+      held = null;
+      inv = Math.max(inv, 0.7);
+      finAnim = { e: t, t: 0.52, d: 0.52, hit: false, slow: 0.22 };
+      tone(260, 780, 0.18, 0.25, 'triangle');
+    }
+
+    function stepFinisher(dt) {
+      if (!finAnim) return;
+      const scaledDt = dt * (finAnim.hit ? 0.55 : finAnim.slow);
+      finAnim.t -= scaledDt;
+      const e = finAnim.e;
+      if (e && e.hp > 0) {
+        const p = 1 - Math.max(0, finAnim.t / finAnim.d);
+        P.f = Math.sign(e.x - P.x) || P.f;
+        P.x += (e.x - P.f * 38 - P.x) * Math.min(1, dt * 24);
+        P.y += (e.y - P.y) * Math.min(1, dt * 24);
+        P.vx = 0;
+        P.vy = 0;
+        P.atk = 0.25;
+        if (!finAnim.hit && p >= 0.45) {
+          finAnim.hit = true;
+          ripLimb(e, e.boss ? 'arm' : 'head');
+          if (P.finBoost && !e.boss) ripLimb(e, 'arm');
+          const bossMul = P.finBoost ? 0.65 : 0.5;
+          e.hp -= e.boss ? e.max * bossMul : e.hp + (P.finBoost ? 90 : 50);
+          if (e.hp <= 0) e.hp = 0;
+          score += P.finBoost ? 220 : 150;
+          saveBest();
+          sup = Math.min(100, sup + (P.finBoost ? 30 : 22));
+          P.hp = Math.min(P.max, P.hp + (P.finBoost ? 22 : 14));
+          P.en = Math.min(P.enMax || 100, P.en + 25);
+          ring = { x: e.x, y: e.y - 20, t: 0.45 };
+          flashes.push({ x: e.x, y: e.y - 24, t: 0.18, r: 72 });
+          stop = 0.09;
+          shake = 24;
+        }
+      }
+      if (finAnim.t <= 0) finAnim = null;
+    }
+
+    function laser(dt) {
+      const on = ([...T.values()].includes('laser') || keys.KeyI) && P.en > (beam ? 1 : 10);
+      if (!on) {
+        beam = null;
+        return;
+      }
+      P.en = Math.max(0, P.en - 38 * dt);
+      const a = tilt(P);
+      const x = P.x + P.f * (13 * Math.cos(a) + 37 * Math.sin(a));
+      const y = P.y + 13 * Math.sin(a) - 37 * Math.cos(a);
+      const t = E.filter(e =>
+        (e.x - x) * P.f > 20 &&
+        Math.abs(e.x - x) < 650 &&
+        Math.abs(e.y - 20 - y) < Math.abs(e.x - x) * 0.8 + 30
+      ).sort((a, b) => Math.abs(a.x - x) - Math.abs(b.x - x))[0];
+
+      let ex = t ? t.x : x + P.f * 650;
+      let ey = t ? t.y - 18 : y;
+      if (ey > 0) {
+        ex = x + (ex - x) * (-y) / (ey - y);
+        ey = 0;
+      }
+      beam = { x, y, ex, ey };
+      sizzle -= dt;
+
+      if (t) {
+        t.hp -= 62 * P.lmul * dt;
+        sup = Math.min(100, sup + 14 * dt);
+        t.stun = Math.max(t.stun, 0.12);
+        t.warn = 0;
+        t.vx += P.f * 500 * dt;
+      }
+      if (sizzle <= 0) {
+        sizzle = 0.07;
+        tone(1900, 1500, 0.09, 0.07, 'sawtooth');
+        tone(95, 80, 0.09, 0.14, 'square');
+        burst('highpass', 3500, 1, 0.08, t ? 0.35 : 0.1);
+        if (t) {
+          bleed(ex, ey, P.f, 2);
+          debris(ex, ey, 2, '#ff8a3d');
+        } else if (ey >= 0) {
+          debris(ex, -3, 2, '#ff8a3d');
+        }
+        shake = Math.max(shake, 3);
+      }
+    }
+
+    function drawBeam() {
+      if (!beam) return;
+      for (const [w, col] of [[13, '#ff1f2e44'], [6, '#ff2a35'], [2, '#fff0e8']]) {
+        for (const o of [-2, 2]) {
+          limb([beam.x, beam.y + o, (beam.x + beam.ex) / 2, (beam.y + beam.ey) / 2 + o / 2, beam.ex, beam.ey], w, col);
+        }
+      }
+      circle(beam.ex, beam.ey, 7 + Math.random() * 7, '#ffb04daa');
+    }
+
+    let inv = 0, dodgeCd = 0, sup = 0, ring = null, ghosts = [], popups = [];
+
+    function addPopup(x, y, txt, col) {
+      if (popups.length > 40) popups.shift();
+      popups.push({ x, y, txt, col, t: 1.05, vy: -55 });
+    }
+
+    function dodge() {
+      const cost = P.dodgeBoost ? 8 : 12;
+      if (dodgeCd > 0 || P.en < cost) return;
+      P.en -= cost;
+      dodgeCd = P.dodgeBoost ? 0.45 : (P.doubleDash ? 0.5 : 0.7);
+      inv = P.dodgeBoost ? 0.65 : 0.5;
+      P.dash = 0;
+      let x = joy.x + (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+      let y = joy.y + (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+      if (Math.hypot(x, y) < 0.3) {
+        x = -P.f;
+        y = -0.3;
+      }
+      const l = Math.hypot(x, y) || 1;
+      P.vx = (x / l) * 1300;
+      P.vy = (y / l) * 1000;
+      burst('bandpass', 1500, 1.5, 0.22, 0.8);
+      tone(900, 250, 0.18, 0.12);
+    }
+
+    function superHit() {
+      if (sup < 100) return;
+      sup = 0;
+      held = null;
+      inv = 1.1;
+      P.atk = 0.5;
+      ring = { x: P.x, y: P.y - 15, t: 0.6 };
+      stop = 0.3;
+      shake = 30;
+      smack(true);
+      tone(200, 25, 1.1, 0.9);
+      burst('lowpass', 900, 0.7, 1, 1.4);
+      tone(80, 900, 0.3, 0.2, 'sawtooth');
+      const range = P.superWide ? 580 : 450;
+      const dmg = P.superWide ? 105 : 85;
+      for (const e of E) {
+        const dx = e.x - P.x, dy = e.y - P.y, d = Math.hypot(dx, dy) || 1;
+        if (d < range) {
+          e.hp -= dmg * P.mul * (P.berserk && P.hp / P.max < 0.35 ? 1.4 : 1);
+          e.stun = 1.3;
+          e.warn = 0;
+          e.guard = 0;
+          e.vx = ((dx / d) || P.f) * 1100;
+          e.vy = (dy / d) * 700 - 250;
+          bleed(e.x, e.y - 25, Math.sign(dx) || 1, 22);
+          flashes.push({ x: e.x, y: e.y - 20, t: 0.12, r: 55 });
+        }
+      }
+      if (P.auraBlast) {
+        for (const e of E) {
+          if (Math.hypot(e.x - P.x, e.y - P.y) < 340) {
+            e.hp -= 45 * P.mul;
+            e.vx += (Math.sign(e.x - P.x) || 1) * 500;
+            e.vy = -300;
+            bleed(e.x, e.y - 20, Math.sign(e.x - P.x) || 1, 10);
+          }
+        }
+        ring = { x: P.x, y: P.y - 15, t: 0.75 };
+      }
+      Q = [];
+      debris(P.x, P.y, 35, '#ffd23f');
+    }
+
+    // =========================================================================
+    // 5. РОСТЕР ГЕРОЕВ И УЛУЧШЕНИЯ
+    // =========================================================================
+    const HEROES = [
+      { n: 'СУКУНА', d: ['Рассечение и мощь', 'Царь проклятий'], suit: '#3b1424', trim: '#ff2a55', max: 145, mul: 1.45, lmul: 1.4, spd: 1.18 },
+      { n: 'НАРУТО', d: ['Расенган и скорость', 'Чакра шиноби'], suit: '#d95d1a', trim: '#ffd166', max: 130, mul: 1.28, lmul: 1.3, spd: 1.22 },
+      { n: 'САСКЕ', d: ['Чидори и точность', 'Молнии Учиха'], suit: '#2b2f6b', trim: '#b388ff', max: 120, mul: 1.32, lmul: 1.45, spd: 1.25 },
+      { n: 'МАДАРА', d: ['Метеоры и сила', 'Легенда клана'], suit: '#5c1824', trim: '#ff8a3d', max: 155, mul: 1.48, lmul: 1.35, spd: 1.15 },
+      { n: 'ОБИТО', d: ['Камуи и маневр', 'Тень и огонь'], suit: '#242238', trim: '#ff5252', max: 128, mul: 1.3, lmul: 1.32, spd: 1.28 },
+      { n: 'КОМЕТА', d: ['Всё поровну', 'Баланс сил'], suit: '#1f7f86', trim: '#c99a2e', max: 115, mul: 1.1, lmul: 1.1, spd: 1.05 },
+      { n: 'СКАЛА', d: ['Много здоровья', 'Сильный удар'], suit: '#8a3b2e', trim: '#9aa4b8', max: 165, mul: 1.4, lmul: 0.95, spd: 0.92 },
+      { n: 'ИСКРА', d: ['Быстрый полёт', 'Мощный лазер'], suit: '#5b2f99', trim: '#35d6e8', max: 100, mul: 1.0, lmul: 1.7, spd: 1.3 }
+    ];
+
+    const HERO_PAGES = Math.ceil(HEROES.length / 3);
+    let heroPage = 0;
+    function visibleHeroes() {
+      return HEROES.slice(heroPage * 3, heroPage * 3 + 3);
+    }
+
+    const UPS = [
+      { n: 'ТЕЛЕПОРТ', d: ['Новая способность', 'за спину врагу'], c: '#b56cff', ok: () => !P.tp, f: () => { P.tp = true; }, key: 1 },
+      { n: 'СУПЕР ЛУЧ', d: ['Новая способность', 'огромный луч'], c: '#ff4d3d', ok: () => !P.sb, f: () => { P.sb = true; }, key: 1 },
+      { n: 'МЕТЕОРЫ', d: ['Дождь метеоров', 'прямо по врагам'], c: '#ff8c3b', ok: () => !P.rain, f: () => { P.rain = true; }, key: 1 },
+      { n: 'ЦЕПЬ МОЛНИЙ', d: ['Разряд бьёт', 'по группе целей'], c: '#5fd0ff', ok: () => !P.chain, f: () => { P.chain = true; }, key: 1 },
+      { n: 'ЩИТ', d: ['Новая способность', 'энергощит 3с'], c: '#6ec8ff', ok: () => !P.shield, f: () => { P.shield = true; }, key: 1 },
+      { n: 'ВЗРЫВ АУРЫ', d: ['Новая способность', 'волна при супере'], c: '#ff6b9d', ok: () => !P.auraBlast, f: () => { P.auraBlast = true; }, key: 1 },
+      { n: 'РЫВОК УДАР', d: ['Рывок сильнее', '+урон в конце'], c: '#ffb347', ok: () => !P.dashHit, f: () => { P.dashHit = true; }, key: 1 },
+      { n: 'ДВОЙНОЙ РЫВОК', d: ['Рывок можно', 'делать чаще'], c: '#55efc4', ok: () => !P.doubleDash, f: () => { P.doubleDash = true; }, key: 1 },
+      { n: 'ОТРАЖЕНИЕ', d: ['Контр сильнее', 'отражает снаряды'], c: '#81ecec', ok: () => !P.reflectBoost, f: () => { P.reflectBoost = true; }, key: 1 },
+
+      { n: 'КРОВЬ И ХИЛ', d: ['Вампиризм +12%', 'лечение от урона'], c: '#e0314b', ok: () => (P.vamp || 0) < 0.36, f: () => { P.vamp = (P.vamp || 0) + 0.12; } },
+      { n: 'КРИТ УДАР', d: ['Шанс крита +18%', 'и мощный удар'], c: '#ffd23f', ok: () => (P.crit || 0.15) < 0.75, f: () => { P.crit = (P.crit || 0.15) + 0.18; } },
+      { n: 'КУЛАКИ', d: ['Урон ударов', '+25%'], f: () => { P.mul *= 1.25; } },
+      { n: 'ЛАЗЕР', d: ['Урон лучей', '+30%'], f: () => { P.lmul *= 1.3; } },
+      { n: 'ТЯЖЁЛЫЙ УДАР', d: ['Мощный удар', '+35% урона'], f: () => { P.heavyMul = (P.heavyMul || 1) * 1.35; } },
+      { n: 'КОМБО МАСТЕР', d: ['Комбо даёт', 'больше очков и супера'], c: '#ff9f43', ok: () => !P.comboMaster, f: () => { P.comboMaster = true; } },
+      { n: 'КРОВАВЫЙ БЕРС', d: ['При HP < 35%', 'урон +40%'], c: '#c0392b', ok: () => !P.berserk, f: () => { P.berserk = true; } },
+      { n: 'ОТРЫВ', d: ['Чаще отрывает', 'конечности'], c: '#8e0d14', ok: () => !P.ripBoost, f: () => { P.ripBoost = true; } },
+      { n: 'ШОК', d: ['Удары оглушают', 'дольше'], c: '#a29bfe', ok: () => !P.stunBoost, f: () => { P.stunBoost = true; } },
+      { n: 'ПАДАЮЩИЙ УДАР', d: ['Удар с высоты', '+50% урона'], c: '#fdcb6e', ok: () => !P.airHit, f: () => { P.airHit = true; } },
+
+      { n: 'ЗДОРОВЬЕ', d: ['Запас +35', 'и полное лечение'], f: () => { P.max += 35; P.hp = P.max; } },
+      { n: 'ЭНЕРГИЯ', d: ['Восстановление', '+45%'], f: () => { P.regen = (P.regen || 1) * 1.45; } },
+      { n: 'СКОРОСТЬ', d: ['Полёт', '+14%'], ok: () => P.spd < 1.9, f: () => { P.spd *= 1.14; } },
+      { n: 'БРОНЯ', d: ['Получаемый урон', '-18%'], ok: () => (P.armor || 1) > 0.4, f: () => { P.armor = (P.armor || 1) * 0.82; } },
+      { n: 'ВТОРОЕ ДЫХАНИЕ', d: ['1 раз за волну', 'не умереть (20 HP)'], c: '#2ecc71', ok: () => !P.secondWind, f: () => { P.secondWind = true; P.swUsed = false; } },
+      { n: 'РЕГЕН БОЙ', d: ['В бою HP', '+10/сек'], c: '#27ae60', ok: () => (P.hpRegen || 0) < 15, f: () => { P.hpRegen = (P.hpRegen || 0) + 10; } },
+      { n: 'УКЛОНЕНИЕ+', d: ['Уклон дольше', 'и дешевле'], c: '#00cec9', ok: () => !P.dodgeBoost, f: () => { P.dodgeBoost = true; } },
+      { n: 'ЖИВУЧЕСТЬ', d: ['HP +25 и броня', '-12% урона'], c: '#55a3ff', f: () => { P.max += 25; P.hp = Math.min(P.max, P.hp + 25); P.armor = (P.armor || 1) * 0.88; } },
+
+      { n: 'СУПЕР ЗАРЯД', d: ['Супер копится', 'на 25% быстрее'], c: '#f39c12', ok: () => (P.supGain || 1) < 1.6, f: () => { P.supGain = (P.supGain || 1) * 1.25; } },
+      { n: 'ДОЛГИЙ СУПЕР', d: ['Супер-удар', 'шире и сильнее'], c: '#e67e22', ok: () => !P.superWide, f: () => { P.superWide = true; } },
+      { n: 'ЭНЕРГОЗАПАС', d: ['Макс. энергия', '+25, полное'], ok: () => (P.enMax || 100) < 150, f: () => { P.enMax = (P.enMax || 100) + 25; P.en = P.enMax; } },
+      { n: 'НАВЫК CD', d: ['Кулдаун навыка', '-20%'], c: '#ffeaa7', ok: () => (P.skillCdMul || 1) > 0.6, f: () => { P.skillCdMul = (P.skillCdMul || 1) * 0.8; } },
+
+      { n: 'ЛЕДНОЙ ВЕТЕР', d: ['Лёд бьёт шире', 'и сильнее'], c: '#74b9ff', ok: () => !P.iceBoost, f: () => { P.iceBoost = true; } },
+      { n: 'ДОБИВАНИЕ+', d: ['Добивание', 'сильнее и чаще'], c: '#fd79a8', ok: () => !P.finBoost, f: () => { P.finBoost = true; } },
+      { n: 'ХВАТКА', d: ['Захват дольше', 'отрыв сильнее'], c: '#a29bfe', ok: () => !P.grabBoost, f: () => { P.grabBoost = true; } },
+      { n: 'МАГНИТ', d: ['Очки HP и стамины', 'летят к тебе быстрее'], c: '#e84393', ok: () => !P.magnet, f: () => { P.magnet = true; } },
+      { n: 'ЖАДНОСТЬ', d: ['+30% очков', 'за убийства'], c: '#fdcb6e', ok: () => !P.scoreBoost, f: () => { P.scoreBoost = true; } }
+    ];
+
+    let offer = [];
+    function makeOffer() {
+      const av = UPS.filter(u => !u.ok || u.ok());
+      const keys_ = av.filter(u => u.key).sort(() => Math.random() - 0.5);
+      const rest = av.filter(u => !u.key).sort(() => Math.random() - 0.5);
+      offer = [...keys_, ...rest].slice(0, 4);
+    }
+
+    let tpCd = 0, sbCd = 0, rainCd = 0, chainCd = 0, sbm = null;
+    let mineCd = 0, shieldCd = 0, shieldT = 0, airMines = [];
+
+    function teleport() {
+      if (!P.tp || tpCd > 0 || P.en < 22 || met) return;
+      P.en -= 22;
+      tpCd = 1.4;
+      inv = Math.max(inv, 0.35);
+      P.dash = 0;
+      flashes.push({ x: P.x, y: P.y - 10, t: 0.12, r: 50 });
+      for (let i = 0; i < 14; i++) {
+        puffs.push({ x: P.x, y: P.y - 10, vx: (Math.random() - 0.5) * 260, vy: (Math.random() - 0.5) * 260, r: 5, t: 0.8, col: '#c99aff' });
+      }
+      const e = near();
+      if (e && Math.hypot(e.x - P.x, e.y - P.y) < 900) {
+        P.x = e.x - (e.f || 1) * (e.boss ? 90 : 60);
+        P.y = e.y;
+        P.f = e.f || 1;
+      } else {
+        P.x += P.f * 320;
+      }
+      P.vx = 0;
+      P.vy = 0;
+      flashes.push({ x: P.x, y: P.y - 10, t: 0.12, r: 50 });
+      tone(200, 1600, 0.18, 0.25);
+      burst('bandpass', 2200, 2, 0.2, 0.6);
+    }
+
+    function superBeam() {
+      if (!P.sb || sbCd > 0 || P.en < 50 || met) return;
+      P.en -= 50;
+      sbCd = 8.5;
+      held = null;
+      const e = near();
+      if (e) P.f = Math.sign(e.x - P.x) || P.f;
+      sbm = {
+        t: 1.25,
+        a: e ? Math.atan2(e.y - 20 - (P.y - 37), Math.max(1, Math.abs(e.x - P.x))) : 0,
+        tick: 0
+      };
+      tone(120, 600, 0.4, 0.4, 'sawtooth');
+      burst('lowpass', 1400, 0.7, 1.3, 1.2);
+      tone(70, 50, 1.2, 0.6, 'square');
+    }
+
+    function spawnTargetedMeteor(target, offsetX = 0, delay = 0) {
+      const leadT = 0.28;
+      const tx = (target ? target.x + (target.vx || 0) * leadT : P.x + P.f * 240) + offsetX;
+      const ty = target ? Math.min(0, target.y + (target.vy || 0) * leadT * 0.4) : 0;
+      if (extraFx.length > 90) extraFx.shift();
+      extraFx.push({
+        kind: 'skyMet',
+        target: target && E.includes(target) ? target : null,
+        offsetX,
+        tx,
+        ty,
+        x: tx + 160,
+        y: ty - 520,
+        delay,
+        spd: 1180,
+        dmg: 45 * (P ? P.mul : 1),
+        rad: 165,
+        fromBoss: false
+      });
+    }
+
+    function meteorRain() {
+      if (!P.rain || rainCd > 0 || P.en < 30) return;
+      P.en -= 30;
+      rainCd = 5.2;
+      const list = E.length > 0 ? E : [{ x: P.x + P.f * 220, y: -40, vx: 0, vy: 0 }];
+      const count = Math.max(3, Math.min(8, list.length + 2));
+      for (let i = 0; i < count; i++) {
+        const target = list[i % list.length];
+        const spread = i >= list.length ? (Math.random() - 0.5) * 65 : 0;
+        spawnTargetedMeteor(target, spread, i * 0.06);
+      }
+      tone(520, 120, 0.28, 0.35, 'sawtooth');
+    }
+
+    function chainZap() {
+      if (!P.chain || chainCd > 0 || P.en < 20) return;
+      P.en -= 20;
+      chainCd = 3.0;
+      let cx = P.x, cy = P.y - 20;
+      const hit = new Set();
+      for (let h = 0; h < 5; h++) {
+        const nx = E.filter(e => !hit.has(e) && Math.hypot(e.x - cx, e.y - 20 - cy) < 370)
+          .sort((a, b) => Math.hypot(a.x - cx, a.y - 20 - cy) - Math.hypot(b.x - cx, b.y - 20 - cy))[0];
+        if (!nx) break;
+        hit.add(nx);
+        nx.hp -= 32 * P.mul;
+        nx.stun = 0.7;
+        nx.vx += (Math.sign(nx.x - cx) || P.f) * 420;
+        if (extraFx.length > 90) extraFx.shift();
+        extraFx.push({ kind: 'zap', x1: cx, y1: cy, x2: nx.x, y2: nx.y - 20, t: 0.24 });
+        bleed(nx.x, nx.y - 20, P.f, 8);
+        cx = nx.x;
+        cy = nx.y - 20;
+      }
+      smack(false);
+      tone(1350, 360, 0.2, 0.25, 'sawtooth');
+    }
+
+    function dropMine() {
+      if (!P.mines || mineCd > 0 || P.en < 16) return;
+      P
